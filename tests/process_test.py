@@ -43,6 +43,9 @@ def main(binary):
         plain = h.run('inspect', '-psample.txt', '--plain').check(redirected=True)
         assert plain.out.startswith(b'path="sample.txt"\tbytes=12\tlines=2\tsha256=')
         assert plain.out.count(b'\n') == 1
+        r = h.run('inspect', '-p', 'sample.txt', '--output', 'json:report.json', stdout_tty=True).check()
+        assert json.loads((root / 'report.json').read_text()) == [row]
+        assert h.run('inspect', '-p', 'sample.txt', '--output', 'json:absent/report.json').code == 74
         assert not h.run('--json', 'inspect', '-p', 'sample.txt', '-q').check(json_output=True).err
         for stdout_tty, stderr_tty in ((True, False), (False, True), (True, True)):
             r = h.run('inspect', '-p', 'sample.txt', stdout_tty=stdout_tty, stderr_tty=stderr_tty).check()

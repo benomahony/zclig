@@ -10,7 +10,10 @@ const Allocator = std.mem.Allocator;
 const eql = std.mem.eql;
 
 pub const Exit = enum(u8) { success = 0, failure = 1, usage = 2, internal = 70, io = 74, config = 78, cancelled = 130 };
-pub const Format = enum { human, plain, json };
+/// `application` is a format the running command declares; Context.format_name says which.
+pub const Format = enum { human, plain, json, application };
+/// A file --output asked for, and the format to write it in.
+pub const Output = struct { format: []const u8, path: []const u8 };
 pub const Source = enum { command_line, environment, project, user, system, default };
 pub const Pair = struct { key: []const u8, value: []const u8 };
 pub const Environment = struct {
@@ -33,6 +36,8 @@ pub const Hooks = struct {
 pub const Runtime = struct {
     out: Stream,
     err: Stream,
+    /// Used only to write the files --output asks for; without it --output is refused.
+    io: ?std.Io = null,
     stdin_tty: bool = false,
     environment: Environment = .{},
     config: Config = .{},
@@ -48,6 +53,15 @@ pub const Context = struct {
     allocator: Allocator,
     runtime: Runtime,
     format: Format,
+    /// The format's name as --format takes it, such as "json" or one the command declares.
+    format_name: []const u8 = "human",
+    /// Whether the command line chose the format, rather than the kind of stdout.
+    chose_format: bool = false,
+    /// The files --output asked for, each written after stdout.
+    outputs: []const Output = &.{},
+    /// The --output file being rendered, or null while rendering to stdout. A handler that also
+    /// writes to stderr checks this to do so only once.
+    rendering_file: ?[]const u8 = null,
     theme: Theme = .{},
     result_title: []const u8 = "Result",
     no_input: bool = false,
@@ -89,6 +103,10 @@ pub const Context = struct {
         const terminal = self.console(self.runtime.err);
         try terminal.print(try safeText(self.allocator, message));
         try terminal.flush();
+    }
+    fn useFormat(self: *Context, name: []const u8) void {
+        self.format_name = name;
+        self.format = if (eql(u8, name, "human")) .human else if (eql(u8, name, "plain")) .plain else if (eql(u8, name, "json")) .json else .application;
     }
     /// Static progress snapshots: deliberately no cursor movement or animations in v0.1.
     pub fn progress(self: *Context, label: []const u8, completed: u64, total: u64) !void {
@@ -148,6 +166,20 @@ pub const Positional = struct {
     /// Used when none are given on the command line.
     default: []const []const u8 = &.{},
 };
+/// A format a command declares, as help describes it.
+pub const FormatInfo = struct {
+    name: []const u8,
+    help: []const u8,
+    /// Whether --<name> is accepted as short for --format <name>, as --json is.
+    shorthand: bool = false,
+};
+/// The formats every command writes.
+pub const builtin_formats = [_][]const u8{ "human", "plain", "json" };
+/// A format a command declares. `render` writes the whole report to the writer it is given, which
+/// is buffered, so a failure never leaves part of a report behind.
+pub fn RowFormat(comptime Row: type) type {
+    return struct { info: FormatInfo, render: *const fn (*Context, []const Row, *std.Io.Writer) anyerror!void };
+}
 pub const CommandSpec = struct {
     name: []const u8,
     description: []const u8,
@@ -165,12 +197,21 @@ pub const Command = struct {
     spec: CommandSpec,
     options: []const Option,
     schema: []const Field,
+    /// The formats this command writes besides the built-in ones.
+    formats: []const FormatInfo = &.{},
     supports_dry_run: bool,
     invoke: *const fn (*Context, []const ?[]const u8, bool, bool) anyerror!void,
     fn hasPrompts(self: Command) bool {
         if (self.spec.destructive != null) return true;
         for (self.options) |o| if (o.info.prompt) return true;
         return false;
+    }
+    /// Every name --format takes for this command, the built-in ones first.
+    pub fn formatNames(self: Command, allocator: Allocator) ![]const []const u8 {
+        const names = try allocator.alloc([]const u8, builtin_formats.len + self.formats.len);
+        @memcpy(names[0..builtin_formats.len], &builtin_formats);
+        for (self.formats, names[builtin_formats.len..]) |format, *name| name.* = format.name;
+        return names;
     }
     fn named(self: Command, name: []const u8) bool {
         if (eql(u8, self.spec.name, name)) return true;
@@ -242,15 +283,19 @@ fn validName(name: []const u8) bool {
     for (name) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_') return false;
     return true;
 }
-const reserved = [_][]const u8{ "help", "version", "json", "plain", "no-color", "quiet", "no-input", "dry-run", "yes" };
+const reserved = [_][]const u8{ "help", "version", "json", "plain", "no-color", "quiet", "no-input", "dry-run", "yes", "format", "output" };
 
 /// Only Row fields become public output. Return a slice allocated from ctx.allocator.
 /// Options fields are flag names (quoted Zig identifiers allow hyphens).
 pub fn command(comptime Options: type, comptime Row: type, comptime spec: CommandSpec, comptime handlers: struct {
     run: *const fn (*Context, Options) anyerror![]const Row,
     dry_run: ?*const fn (*Context, Options) anyerror![]const Row = null,
-    /// Replaces the default table in human mode only; --plain and --json stay framework contracts.
+    /// Replaces the default table in human mode only; --plain stays a framework contract.
     human: ?*const fn (*Context, []const Row) anyerror!void = null,
+    /// Replaces the default array of records with the application's own JSON document.
+    json: ?*const fn (*Context, []const Row, *std.Io.Writer) anyerror!void = null,
+    /// Further formats for --format and --output.
+    formats: []const RowFormat(Row) = &.{},
 }) Command {
     const Impl = struct {
         const all_fields = structFields(Options);
@@ -301,6 +346,21 @@ pub fn command(comptime Options: type, comptime Row: type, comptime spec: Comman
             }
             break :blk result;
         };
+        const formats = blk: {
+            var result: [handlers.formats.len]FormatInfo = undefined;
+            for (handlers.formats, 0..) |format, i| {
+                const name = format.info.name;
+                if (!validName(name)) @compileError("Invalid format name");
+                for (builtin_formats) |builtin| if (eql(u8, builtin, name)) @compileError("Built-in formats cannot be redeclared: " ++ name);
+                for (result[0..i]) |prior| if (eql(u8, prior.name, name)) @compileError("Duplicate format: " ++ name);
+                if (format.info.shorthand) {
+                    for (reserved) |taken| if (eql(u8, taken, name)) @compileError("Reserved option name: " ++ name);
+                    for (options) |o| if (eql(u8, o.info.name, name)) @compileError("An option already uses the format's shorthand: " ++ name);
+                }
+                result[i] = format.info;
+            }
+            break :blk result;
+        };
         const schema = blk: {
             if (rf.len == 0) @compileError("Public result records must have fields");
             var result: [rf.len]Field = undefined;
@@ -346,11 +406,49 @@ pub fn command(comptime Options: type, comptime Row: type, comptime spec: Comman
             }
             const rows = if (dry_run) try handlers.dry_run.?(ctx, opts) else try handlers.run(ctx, opts);
             try ctx.checkCancelled();
-            if (handlers.human != null and ctx.format == .human) return handlers.human.?(ctx, rows);
-            try render(Row, ctx, rows);
+            // Every file is rendered before stdout is written, so a failure leaves neither behind.
+            const reports = try ctx.allocator.alloc([]const u8, ctx.outputs.len);
+            for (ctx.outputs, reports) |output, *report| report.* = try renderFile(ctx, rows, output);
+            try show(ctx, rows);
+            try ctx.runtime.out.writer.flush();
+            for (ctx.outputs, reports) |output, report| try writeOutput(ctx, output, report);
+        }
+        /// Writes the rows to stdout in the context's format.
+        fn show(ctx: *Context, rows: []const Row) !void {
+            const write = switch (ctx.format) {
+                .human => return if (handlers.human) |human| human(ctx, rows) else render(Row, ctx, rows),
+                .plain => return render(Row, ctx, rows),
+                .json => handlers.json orelse return render(Row, ctx, rows),
+                .application => inline for (handlers.formats) |format| {
+                    if (eql(u8, format.info.name, ctx.format_name)) break format.render;
+                } else return error.UndeclaredFormat,
+            };
+            var buffer: std.Io.Writer.Allocating = .init(ctx.allocator);
+            try write(ctx, rows, &buffer.writer);
+            try ctx.runtime.out.writer.writeAll(buffer.written());
+        }
+        /// The rows in one --output file's format, as an uncoloured stdout would get them.
+        fn renderFile(ctx: *Context, rows: []const Row, output: Output) ![]const u8 {
+            const saved = ctx.*;
+            defer {
+                ctx.runtime.out = saved.runtime.out;
+                ctx.format = saved.format;
+                ctx.format_name = saved.format_name;
+                ctx.rendering_file = null;
+            }
+            var buffer: std.Io.Writer.Allocating = .init(ctx.allocator);
+            ctx.runtime.out = .{ .writer = &buffer.writer };
+            ctx.useFormat(output.format);
+            ctx.rendering_file = output.path;
+            try show(ctx, rows);
+            return buffer.written();
         }
     };
-    return .{ .spec = spec, .options = &Impl.options, .schema = &Impl.schema, .supports_dry_run = handlers.dry_run != null, .invoke = Impl.invoke };
+    return .{ .spec = spec, .options = &Impl.options, .schema = &Impl.schema, .formats = &Impl.formats, .supports_dry_run = handlers.dry_run != null, .invoke = Impl.invoke };
+}
+fn writeOutput(ctx: *Context, output: Output, report: []const u8) !void {
+    const io = ctx.runtime.io orelse return ctx.fail(.internal, "This application cannot write files for --output.", "Redirect stdout to a file instead.");
+    native.replaceFile(io, output.path, report) catch |err| return ctx.fail(.io, try std.fmt.allocPrint(ctx.allocator, "Could not write {s}: {s}.", .{ output.path, @errorName(err) }), "Check that its directory exists and is writable, or give --output another path.");
 }
 fn unwrap(value: anytype) baseType(@TypeOf(value)) {
     return if (@typeInfo(@TypeOf(value)) == .optional) value.? else value;
@@ -393,6 +491,7 @@ fn render(comptime Row: type, ctx: *Context, rows: []const Row) !void {
     var buffer: std.Io.Writer.Allocating = .init(ctx.allocator);
     const w = &buffer.writer;
     switch (ctx.format) {
+        .application => return error.UndeclaredFormat,
         .json => {
             try std.json.Stringify.value(rows, .{}, w);
             try w.writeByte('\n');
@@ -474,7 +573,8 @@ pub const App = struct {
     pub fn run(self: App, allocator: Allocator, args: []const []const u8, runtime: Runtime) Exit {
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
-        var ctx: Context = .{ .theme = self.theme, .allocator = arena.allocator(), .runtime = runtime, .format = if (runtime.out.capabilities.interactive) .human else .plain };
+        var ctx: Context = .{ .theme = self.theme, .allocator = arena.allocator(), .runtime = runtime, .format = .human };
+        if (!runtime.out.capabilities.interactive) ctx.useFormat("plain");
         // Environment policy still applies to injected capabilities.
         const no_color = if (runtime.environment.get("NO_COLOR")) |v| v.len != 0 else false;
         const dumb = if (runtime.environment.get("TERM")) |v| eql(u8, v, "dumb") else false;
@@ -485,7 +585,7 @@ pub const App = struct {
         if (dumb) {
             ctx.runtime.out.capabilities.interactive = false;
             ctx.runtime.err.capabilities.interactive = false;
-            ctx.format = .plain;
+            ctx.useFormat("plain");
         }
         const code = self.dispatch(&ctx, args) catch |err| blk: {
             const failure: Failure = ctx.failure orelse switch (err) {
@@ -542,12 +642,13 @@ pub const App = struct {
         var want_help = args.len == 0;
         var want_version = false;
         var help_cmd: ?*const Command = null;
-        for (args) |arg| {
+        for (args, 0..) |arg, i| {
             if (eql(u8, arg, "--")) break;
             if (eql(u8, arg, "--help") or eql(u8, arg, "-h")) want_help = true;
             if (eql(u8, arg, "--version")) want_version = true;
-            if (eql(u8, arg, "--plain") or eql(u8, arg, "--json")) {
-                ctx.format = .plain;
+            const format = if (std.mem.startsWith(u8, arg, "--format=")) arg["--format=".len..] else if (eql(u8, arg, "--format") and i + 1 < args.len) args[i + 1] else "human";
+            if (eql(u8, arg, "--plain") or eql(u8, arg, "--json") or !eql(u8, format, "human")) {
+                ctx.useFormat("plain");
                 ctx.runtime.out.capabilities.color = false;
             }
             if (eql(u8, arg, "--no-color")) {
@@ -560,6 +661,10 @@ pub const App = struct {
         while (scan < args.len) : (scan += 1) {
             const arg = args[scan];
             if (eql(u8, arg, "--")) break;
+            if (eql(u8, arg, "--format") or eql(u8, arg, "--output")) {
+                scan += 1;
+                continue;
+            }
             if (eql(u8, arg, "help") and scan == 0) {
                 want_help = true;
                 if (args.len > 1) help_cmd = self.find(args[1]);
@@ -607,12 +712,14 @@ pub const App = struct {
         var prefix: parser_backend.Parser = .{ .params = &prefix_params, .iter = &prefix_iter, .diagnostic = &diag };
         var selected: ?*const Command = null;
         var prefix_flags: [base_count]bool = @splat(false);
+        var chosen: Chosen = .{};
         while (prefix.next() catch |err| return self.parseError(ctx, diag, err)) |arg| {
             if (arg.param.id == positional_id) {
                 selected = self.find(arg.value.?);
                 break;
             }
             prefix_flags[arg.param.id] = true;
+            try chosen.add(ctx, arg.param.id, arg.value);
         }
         const cmd = selected orelse return ctx.fail(.usage, if (prefix_iter.index > 0) try std.fmt.allocPrint(ctx.allocator, "Unknown command '{s}'.", .{args[prefix_iter.index - 1]}) else "A command is required.", try std.fmt.allocPrint(ctx.allocator, "Run '{s} --help' to list commands.", .{self.name}));
         var params: std.ArrayList(parser_backend.Param) = .empty;
@@ -621,6 +728,7 @@ pub const App = struct {
         if (cmd.supports_dry_run) try params.append(ctx.allocator, .{ .id = dry_run_id, .names = .{ .long = "dry-run", .short = 'n' }, .takes_value = .none });
         if (cmd.spec.destructive != null) try params.append(ctx.allocator, .{ .id = yes_id, .names = .{ .long = "yes" }, .takes_value = .none });
         for (cmd.options, 0..) |o, i| try params.append(ctx.allocator, .{ .id = option_start + i, .names = .{ .long = o.info.name, .short = o.info.short }, .takes_value = if (o.kind == .boolean) .boolean else .one });
+        for (cmd.formats, 0..) |format, i| if (format.shorthand) try params.append(ctx.allocator, .{ .id = option_start + cmd.options.len + i, .names = .{ .long = format.name }, .takes_value = .none });
         try params.append(ctx.allocator, .{ .id = positional_id, .names = .{}, .takes_value = .many });
         var iter: parser_backend.SliceIterator = .{ .args = args[prefix_iter.index..] };
         var parser: parser_backend.Parser = .{ .params = params.items, .iter = &iter, .diagnostic = &diag };
@@ -638,6 +746,11 @@ pub const App = struct {
             }
             if (id < option_start) {
                 flags[id] = true;
+                try chosen.add(ctx, id, arg.value);
+                continue;
+            }
+            if (id >= option_start + cmd.options.len) {
+                try chosen.shorthand(ctx, cmd.formats[id - option_start - cmd.options.len].name);
                 continue;
             }
             if (raw[id - option_start] != null) return ctx.fail(.usage, try std.fmt.allocPrint(ctx.allocator, "--{s} was supplied more than once.", .{cmd.options[id - option_start].info.name}), "Supply each option once; flags override environment and configuration.");
@@ -647,9 +760,7 @@ pub const App = struct {
             if (arguments.items.len < p.min) return ctx.fail(.usage, try std.fmt.allocPrint(ctx.allocator, "{s} needs at least {d} {s}.", .{ cmd.spec.name, p.min, p.metavar }), try std.fmt.allocPrint(ctx.allocator, "Supply {s} after the command; see --help.", .{p.metavar}));
             ctx.arguments = if (arguments.items.len == 0) p.default else arguments.items;
         }
-        if (flags[json_id] and flags[plain_id]) return ctx.fail(.usage, "--json and --plain cannot be combined.", "Choose one output format.");
-        if (flags[json_id]) ctx.format = .json;
-        if (flags[plain_id]) ctx.format = .plain;
+        try chosen.apply(ctx, cmd.*);
         if (flags[no_color_id] or ctx.format != .human) ctx.runtime.out.capabilities.color = false;
         if (flags[no_color_id]) ctx.runtime.err.capabilities.color = false;
         ctx.no_input = flags[no_input_id];
@@ -781,30 +892,92 @@ pub const App = struct {
             }
             try w.print("\nRun '{s} help <command>' for examples and options.\n\nOptions:\n", .{self.name});
         }
-        try w.writeAll("  -h, --help  Show help without running a handler\n      --version  Show version\n      --json  Emit a JSON array of public records\n      --plain  Emit stable unwrapped key=JSON records\n      --no-color  Disable color on both streams\n  -q, --quiet  Suppress progress\n");
+        try w.writeAll("  -h, --help  Show help without running a handler\n      --version  Show version\n      --format <name>  Choose what stdout gets");
         if (cmd) |c| {
+            try w.print(" [choices: {s}]", .{try std.mem.join(ctx.allocator, " ", try c.formatNames(ctx.allocator))});
+        }
+        try w.writeAll("\n      --output <format>:<path>  Also write the results to a file; may be repeated\n      --json  Emit a JSON array of public records\n      --plain  Emit stable unwrapped key=JSON records\n      --no-color  Disable color on both streams\n  -q, --quiet  Suppress progress\n");
+        if (cmd) |c| {
+            try plainFormats(w, c.formats);
             try w.writeAll("\nPublic result fields:\n");
             for (c.schema) |f| try w.print("  {s}: {s}{s}\n", .{ f.name, @tagName(f.kind), if (f.nullable) "?" else "" });
         }
         if (self.support) |s| try w.print("\nHelp and feedback: {s}\n", .{s});
     }
 };
+/// The formats a command declares, with their help.
+fn plainFormats(w: *std.Io.Writer, formats: []const FormatInfo) !void {
+    if (formats.len == 0) return;
+    try w.writeAll("\nOutput formats:\n");
+    for (formats) |format| {
+        try w.print("  {s}  {s}", .{ format.name, format.help });
+        if (format.shorthand) try w.print(" [shorthand: --{s}]", .{format.name});
+        try w.writeByte('\n');
+    }
+}
 /// " PATH...", " [PATH...]" or "" for a command's usage line.
 pub fn positionalUsage(allocator: Allocator, positional: ?Positional) ![]const u8 {
     const p = positional orelse return "";
     return if (p.min > 0) std.fmt.allocPrint(allocator, " {s}...", .{p.metavar}) else std.fmt.allocPrint(allocator, " [{s}...]", .{p.metavar});
 }
+/// The output the command line asks for, wherever its options stand.
+const Chosen = struct {
+    format: ?[]const u8 = null,
+    /// The format as it was asked for, such as "--json" or "--format json", to name in errors.
+    written: []const u8 = "",
+    outputs: std.ArrayList(Output) = .empty,
+
+    fn add(self: *Chosen, ctx: *Context, id: usize, value: ?[]const u8) !void {
+        switch (id) {
+            json_id => try self.choose(ctx, "json", "--json"),
+            plain_id => try self.choose(ctx, "plain", "--plain"),
+            format_id => try self.choose(ctx, value.?, try std.fmt.allocPrint(ctx.allocator, "--format {s}", .{value.?})),
+            output_id => {
+                const colon = std.mem.indexOfScalar(u8, value.?, ':') orelse 0;
+                if (colon == 0 or colon + 1 == value.?.len) return ctx.fail(.usage, try std.fmt.allocPrint(ctx.allocator, "--output {s} does not name a format and a path.", .{value.?}), "Write it as --output <format>:<path>, such as --output json:report.json.");
+                const output: Output = .{ .format = value.?[0..colon], .path = value.?[colon + 1 ..] };
+                for (self.outputs.items) |prior| if (eql(u8, prior.path, output.path)) return ctx.fail(.usage, try std.fmt.allocPrint(ctx.allocator, "--output writes {s} more than once.", .{output.path}), "Give each report its own path.");
+                try self.outputs.append(ctx.allocator, output);
+            },
+            else => {},
+        }
+    }
+    fn shorthand(self: *Chosen, ctx: *Context, name: []const u8) !void {
+        try self.choose(ctx, name, try std.fmt.allocPrint(ctx.allocator, "--{s}", .{name}));
+    }
+    fn choose(self: *Chosen, ctx: *Context, name: []const u8, written: []const u8) !void {
+        if (self.format) |prior| if (!eql(u8, prior, name)) return ctx.fail(.usage, try std.fmt.allocPrint(ctx.allocator, "{s} and {s} cannot be combined.", .{ self.written, written }), "Choose one output format.");
+        self.format = name;
+        self.written = written;
+    }
+    fn apply(self: *Chosen, ctx: *Context, cmd: Command) !void {
+        const names = try cmd.formatNames(ctx.allocator);
+        if (self.format) |name| {
+            try requireFormat(ctx, cmd, names, name);
+            ctx.useFormat(name);
+            ctx.chose_format = true;
+        }
+        for (self.outputs.items) |output| try requireFormat(ctx, cmd, names, output.format);
+        ctx.outputs = self.outputs.items;
+    }
+    fn requireFormat(ctx: *Context, cmd: Command, names: []const []const u8, name: []const u8) !void {
+        for (names) |known| if (eql(u8, known, name)) return;
+        return ctx.fail(.usage, try std.fmt.allocPrint(ctx.allocator, "{s} has no output format '{s}'.", .{ cmd.spec.name, name }), try std.fmt.allocPrint(ctx.allocator, "Choose one of: {s}.", .{try std.mem.join(ctx.allocator, ", ", names)}));
+    }
+};
 const help_id = 0;
 const version_id = 1;
 const json_id = 2;
 const plain_id = 3;
 const no_color_id = 4;
 const quiet_id = 5;
-const base_count = 6;
-const no_input_id = 6;
-const dry_run_id = 7;
-const yes_id = 8;
-const option_start = 9;
+const format_id = 6;
+const output_id = 7;
+const base_count = 8;
+const no_input_id = 8;
+const dry_run_id = 9;
+const yes_id = 10;
+const option_start = 11;
 const positional_id = std.math.maxInt(usize);
 const base_params = [_]parser_backend.Param{
     .{ .id = help_id, .names = .{ .long = "help", .short = 'h' }, .takes_value = .none },
@@ -813,6 +986,8 @@ const base_params = [_]parser_backend.Param{
     .{ .id = plain_id, .names = .{ .long = "plain" }, .takes_value = .none },
     .{ .id = no_color_id, .names = .{ .long = "no-color" }, .takes_value = .none },
     .{ .id = quiet_id, .names = .{ .long = "quiet", .short = 'q' }, .takes_value = .none },
+    .{ .id = format_id, .names = .{ .long = "format" }, .takes_value = .one },
+    .{ .id = output_id, .names = .{ .long = "output" }, .takes_value = .one },
 };
 fn baseParams() [base_count + 1]parser_backend.Param {
     return base_params ++ .{parser_backend.Param{ .id = positional_id, .names = .{}, .takes_value = .many }};
@@ -820,4 +995,5 @@ fn baseParams() [base_count + 1]parser_backend.Param {
 
 test {
     _ = @import("tests.zig");
+    _ = @import("format_tests.zig");
 }

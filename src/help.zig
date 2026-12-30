@@ -12,7 +12,8 @@ const Entry = struct {
     required: bool = false,
 };
 const output_entries = [_]Entry{
-    // .{ .name = "json", .help = "Print public results as a JSON array." },
+    .{ .name = "output", .metavar = "FORMAT:PATH", .help = "Also write the results to a file; may be repeated." },
+    .{ .name = "json", .help = "Print public results as a JSON array." },
     .{ .name = "plain", .help = "Print stable records without layout or wrapping." },
     .{ .name = "no-color", .help = "Disable color on both output streams." },
     .{ .name = "quiet", .short = 'q', .help = "Suppress progress messages." },
@@ -121,7 +122,7 @@ pub fn render(app: cli.App, ctx: *cli.Context, cmd: ?*const cli.Command) !void {
             try console.writer.writeByte('\n');
         }
     }
-    try optionPanel(ctx, panel, "Output", &output_entries);
+    try outputPanels(ctx, panel, cmd);
     try optionPanel(ctx, panel, "Help", &help_entries);
     if (cmd) |c| {
         // Keep the public record contract discoverable without another large table.
@@ -139,6 +140,30 @@ pub fn render(app: cli.App, ctx: *cli.Context, cmd: ?*const cli.Command) !void {
         try p.paragraph(console, try p.literal(ctx.allocator, support), ctx.theme.muted);
     }
     try console.writer.writeByte('\n');
+}
+
+/// The options that choose the output, and what each format the command declares is for.
+fn outputPanels(ctx: *cli.Context, panel: p.Panel, cmd: ?*const cli.Command) !void {
+    var output: std.ArrayList(Entry) = .empty;
+    const names = if (cmd) |c| try c.formatNames(ctx.allocator) else &cli.builtin_formats;
+    try output.append(ctx.allocator, .{ .name = "format", .metavar = "FORMAT", .help = "Choose what stdout gets.", .details = try std.fmt.allocPrint(ctx.allocator, "[choices: {s}]", .{try std.mem.join(ctx.allocator, ", ", names)}) });
+    try output.appendSlice(ctx.allocator, &output_entries);
+    try optionPanel(ctx, panel, "Output", output.items);
+    const formats = if (cmd) |c| c.formats else return;
+    if (formats.len == 0) return;
+    try panel.begin("Output formats");
+    var width: usize = 8;
+    for (formats) |format| width = @max(width, format.name.len);
+    width = @min(width, panel.inner() / 3);
+    for (formats) |format| {
+        const help = if (format.shorthand) try std.fmt.allocPrint(ctx.allocator, "{s} [shorthand: --{s}]", .{ format.help, format.name }) else format.help;
+        try panel.row(&.{
+            .{ .text = try p.literal(ctx.allocator, format.name), .style = ctx.theme.value },
+            .{ .text = try p.literal(ctx.allocator, help) },
+        }, &.{ width, panel.inner() - width - 2 });
+    }
+    try panel.end();
+    try panel.console.writer.writeByte('\n');
 }
 
 fn optionPanel(ctx: *cli.Context, panel: p.Panel, title: []const u8, entries: []const Entry) !void {

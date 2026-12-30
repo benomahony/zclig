@@ -110,12 +110,26 @@ The result struct is a **public interface**. Construct it explicitly from intern
 | --- | --- |
 | Default on a capable terminal | zrich record card for one result, tables for multiple results; automatic color and width-aware layout |
 | Default with stdout redirected | Stable plain records |
-| `--plain` | One unwrapped record per line, declaration-order `key=JSON-value` fields separated by tabs; no headers, borders, padding, or ANSI |
-| `--json` | One JSON array and trailing newline, using public field names and native scalar types |
+| `--format <name>` | The named format: `human`, `plain`, `json`, or one the command declares |
+| `--plain` | Short for `--format plain`: one unwrapped record per line, declaration-order `key=JSON-value` fields separated by tabs; no headers, borders, padding, or ANSI |
+| `--json` | Short for `--format json`: one JSON array and trailing newline, using public field names and native scalar types |
+| `--output <format>:<path>` | The same results in that format, written to a file as well as whatever stdout gets; may be repeated |
+
+Asking for two different formats, such as `--json --format plain`, is a usage error. An `--output` file is written beside its target and renamed into place, so a reader never sees part of a report; one that cannot be written exits with 74. `--output` needs `Runtime.io`, which `cli.native.runtime` sets.
+
+A command declares further formats through the `.formats` handler. Each has a name, a line of help and a `render(ctx, rows, writer)` function that serves both `--format` and `--output`; `.shorthand = true` also accepts `--<name>`. A `.json` handler of the same shape replaces the array of records with the application's own JSON document.
+
+```zig
+.{ .run = check, .formats = &.{
+    .{ .info = .{ .name = "sarif", .help = "SARIF 2.1.0, for code scanning." }, .render = renderSarif },
+} }
+```
+
+`ctx.chose_format` says whether the command line named a format, and `ctx.rendering_file` is set while a handler renders an `--output` file, so one that also writes to stderr can do so once.
 
 Plain strings use JSON escaping, so tabs/newlines/control characters cannot split records. Empty plain output has zero records; empty JSON is `[]`. Human formatting may evolve; plain and JSON formats are contracts. Results are validated and rendered into a buffer before writing, preventing serialization errors from leaving malformed partial JSON. A failed pipe can still truncate bytes already sent; it returns the I/O exit status. Invalid UTF-8 and nonfinite result numbers are rejected. Arbitrary nested records and streaming output are future work. Pass a `.human` handler to `cli.command` to replace the default card or table on a terminal; `--plain` and `--json` output is unaffected. A handler can set `ctx.status` (for example to `.failure` when a linter finds problems) to exit non-zero after its results render.
 
-`NO_COLOR` when nonempty, `TERM=dumb`, and `--no-color` suppress color. Output and diagnostics detect their terminals separately. `--plain` and `--json` affect stdout only. Narrow human tables fall back to plain records. Progress is a static snapshot on stderr; there are no animations in this version. `-q` suppresses progress, while essential errors remain visible. No color override or unimplemented pager/verbosity switch is advertised.
+`NO_COLOR` when nonempty, `TERM=dumb`, and `--no-color` suppress color. Output and diagnostics detect their terminals separately. `--format` and its shorthands affect stdout only. Narrow human tables fall back to plain records. Progress is a static snapshot on stderr; there are no animations in this version. `-q` suppresses progress, while essential errors remain visible. No color override or unimplemented pager/verbosity switch is advertised.
 
 ## Helpful errors and interaction
 
@@ -146,7 +160,7 @@ Applications own signal registration, cancellation of blocking I/O, rollback, an
 
 Declare a destructive policy through `CommandSpec.destructive` only when `--yes` is suitable for your operation. This enables confirmation/`--yes`/`--no-input`. Provide `.dry_run = preview_handler` separately to enable `--dry-run`/`-n`; that handler alone runs during previews, with the same typed validation and result schema. The framework cannot enforce absence of side effects inside your preview, infer reversibility, authorize an operation, or implement transactional safety. Severe operations should use application-defined typed confirmation options instead.
 
-All command scratch data and results live in an arena backed by the explicit allocator passed to `run`. Writers, environment, hooks, and user state remain caller-owned. Handlers can use `ctx.allocator` without per-object frees; nothing allocated there may escape the invocation. Diagnostics are escaped as literal text, not interpreted as zrich markup. The core performs no network calls, reads no global environment, and opens no files.
+All command scratch data and results live in an arena backed by the explicit allocator passed to `run`. Writers, environment, hooks, and user state remain caller-owned. Handlers can use `ctx.allocator` without per-object frees; nothing allocated there may escape the invocation. Diagnostics are escaped as literal text, not interpreted as zrich markup. The core performs no network calls, reads no global environment, and opens no files except those `--output` names.
 
 ## Verification and scope
 

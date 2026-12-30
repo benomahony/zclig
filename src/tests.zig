@@ -1,14 +1,14 @@
 const std = @import("std");
 const cli = @import("root.zig");
-const Options = struct { name: []const u8, count: u32 = 1 };
-const Row = struct { name: []const u8, count: u32 };
+pub const Options = struct { name: []const u8, count: u32 = 1 };
+pub const Row = struct { name: []const u8, count: u32 };
 fn greet(ctx: *cli.Context, options: Options) ![]const Row {
     try ctx.progress("Preparing", 1, 1);
     const rows = try ctx.allocator.alloc(Row, 1);
     rows[0] = .{ .name = options.name, .count = options.count };
     return rows;
 }
-const app: cli.App = .{ .name = "test", .version = "1.0", .description = "Test CLI", .commands = &.{cli.command(Options, Row, .{
+pub const app: cli.App = .{ .name = "test", .version = "1.0", .description = "Test CLI", .commands = &.{cli.command(Options, Row, .{
     .name = "greet",
     .description = "Greet someone",
     .aliases = &.{"hello"},
@@ -50,21 +50,21 @@ test "aliases dispatch to and show help for the primary command" {
     });
 }
 
-const Capture = struct {
+pub const Capture = struct {
     out: std.Io.Writer.Allocating,
     err: std.Io.Writer.Allocating,
-    fn init() Capture {
+    pub fn init() Capture {
         return .{ .out = .init(std.testing.allocator), .err = .init(std.testing.allocator) };
     }
-    fn deinit(self: *Capture) void {
+    pub fn deinit(self: *Capture) void {
         self.out.deinit();
         self.err.deinit();
     }
-    fn runtime(self: *Capture) cli.Runtime {
+    pub fn runtime(self: *Capture) cli.Runtime {
         return .{ .out = .{ .writer = &self.out.writer }, .err = .{ .writer = &self.err.writer } };
     }
 };
-fn contains(bytes: []const u8, text: []const u8) !void {
+pub fn contains(bytes: []const u8, text: []const u8) !void {
     try std.testing.expect(std.mem.indexOf(u8, bytes, text) != null);
 }
 
